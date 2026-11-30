@@ -1,0 +1,10 @@
+CompileFlags:
+  Add:
+    - "-std=c23"
+    - "-Wall"
+    - "-Wextra"
+    - "-Wpedantic"
+Completion:
+  HeaderInsertion: Never
+Diagnostics:
+  UnusedIncludes: None

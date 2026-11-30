@@ -1,0 +1,10 @@
+[
+  {
+    "label": "Build",
+    "command": "./build.sh",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "use_new_terminal": false,
+    "reveal": "no_focus",
+    "hide": "on_success"
+  },
+]
