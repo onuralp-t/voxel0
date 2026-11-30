@@ -1,8 +1,8 @@
 #include <assert.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include <stddef.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
@@ -13,18 +13,33 @@
 
 constexpr int32_t window_width_px_initial = 1280;
 constexpr int32_t window_height_px_initial = 720;
-constexpr char window_title_utf8[] = "Voxel Engine - Stage 2";
+constexpr char window_title_utf8[] = "Voxel Engine - Stage 3";
 
 constexpr SDL_FColor sky_clear_color_rgba = {
-    .r = 0.39f,
-    .g = 0.58f,
-    .b = 0.93f,
+    .r = 0.48f,
+    .g = 0.70f,
+    .b = 0.96f,
     .a = 1.00f,
 };
 
-constexpr float camera_fov_y_rad = 60.0f * (3.1415926535f / 180.0f);
+constexpr float pi_f32 = 3.1415926535f;
+constexpr float camera_fov_y_rad = 70.0f * (pi_f32 / 180.0f);
 constexpr float camera_near_m = 0.1f;
-constexpr float camera_far_m = 100.0f;
+constexpr float camera_far_m = 250.0f;
+constexpr float camera_pitch_limit_rad = 89.0f * (pi_f32 / 180.0f);
+constexpr float camera_move_speed_mps = 8.0f;
+constexpr float camera_sprint_multiplier = 2.2f;
+constexpr float camera_mouse_sensitivity_rad_per_px = 0.0022f;
+
+constexpr int32_t chunk_size_x = 32;
+constexpr int32_t chunk_size_y = 16;
+constexpr int32_t chunk_size_z = 32;
+constexpr int32_t chunk_volume_blocks = chunk_size_x * chunk_size_y * chunk_size_z;
+
+constexpr uint32_t atlas_tile_size_px = 16;
+constexpr uint32_t atlas_tile_count = 4;
+constexpr uint32_t atlas_width_px = atlas_tile_size_px * atlas_tile_count;
+constexpr uint32_t atlas_height_px = atlas_tile_size_px;
 
 #ifdef NDEBUG
 constexpr bool is_gpu_debug_enabled = false;
@@ -34,7 +49,8 @@ constexpr bool is_gpu_debug_enabled = true;
 
 static_assert(window_width_px_initial > 0);
 static_assert(window_height_px_initial > 0);
-// static_assert(camera_near_m > 0.0f && camera_far_m > camera_near_m);
+static_assert(chunk_size_x > 0 && chunk_size_y > 0 && chunk_size_z > 0);
+static_assert(atlas_tile_size_px == 16 && atlas_tile_count == 4);
 
 // ============================================================================
 // Math Layer (Column-Major, Right-Handed World -> SDL_GPU NDC [0, 1] Depth)
@@ -53,9 +69,19 @@ struct mat4 {
 static_assert(sizeof(struct vec3) == 3 * sizeof(float));
 static_assert(sizeof(struct mat4) == 16 * sizeof(float));
 
+static struct vec3 vec3_add(struct vec3 a, struct vec3 b)
+{
+    return (struct vec3){ a.x + b.x, a.y + b.y, a.z + b.z };
+}
+
 static struct vec3 vec3_sub(struct vec3 a, struct vec3 b)
 {
     return (struct vec3){ a.x - b.x, a.y - b.y, a.z - b.z };
+}
+
+static struct vec3 vec3_scale(struct vec3 v, float s)
+{
+    return (struct vec3){ v.x * s, v.y * s, v.z * s };
 }
 
 static struct vec3 vec3_cross(struct vec3 a, struct vec3 b)
@@ -77,7 +103,7 @@ static struct vec3 vec3_normalize(struct vec3 v)
     const float len_sq = vec3_dot(v, v);
     assert(len_sq > 1e-12f);
     const float inv_len = 1.0f / sqrtf(len_sq);
-    return (struct vec3){ v.x * inv_len, v.y * inv_len, v.z * inv_len };
+    return vec3_scale(v, inv_len);
 }
 
 static struct mat4 mat4_multiply(struct mat4 lhs, struct mat4 rhs)
@@ -101,7 +127,7 @@ static struct mat4 mat4_perspective_zo(
     float near_m,
     float far_m)
 {
-    assert(fov_y_rad > 0.0f && fov_y_rad < 3.14159265f);
+    assert(fov_y_rad > 0.0f && fov_y_rad < pi_f32);
     assert(aspect_ratio > 0.0f);
     assert(near_m > 0.0f && far_m > near_m);
 
@@ -143,46 +169,31 @@ static struct mat4 mat4_look_at(struct vec3 eye_m, struct vec3 target_m, struct 
     return out;
 }
 
-static struct mat4 mat4_rotate_y(float angle_rad)
-{
-    const float c = cosf(angle_rad);
-    const float s = sinf(angle_rad);
-
-    struct mat4 out = {};
-    out.m[0 * 4 + 0] = c;
-    out.m[0 * 4 + 2] = -s;
-    out.m[1 * 4 + 1] = 1.0f;
-    out.m[2 * 4 + 0] = s;
-    out.m[2 * 4 + 2] = c;
-    out.m[3 * 4 + 3] = 1.0f;
-    return out;
-}
-
-static struct mat4 mat4_rotate_x(float angle_rad)
-{
-    const float c = cosf(angle_rad);
-    const float s = sinf(angle_rad);
-
-    struct mat4 out = {};
-    out.m[0 * 4 + 0] = 1.0f;
-    out.m[1 * 4 + 1] = c;
-    out.m[1 * 4 + 2] = s;
-    out.m[2 * 4 + 1] = -s;
-    out.m[2 * 4 + 2] = c;
-    out.m[3 * 4 + 3] = 1.0f;
-    return out;
-}
-
 // ============================================================================
-// Shared Vertex Format
+// Shared Interface Types (Platform <-> Higher Layers)
 // ============================================================================
 
 struct voxel_vertex {
     float position_m[3];
-    float color_rgb[3];
+    float uv[2];
+    float shade;
 };
 
 static_assert(sizeof(struct voxel_vertex) == 6 * sizeof(float));
+
+struct platform_input {
+    float mouse_delta_x_px;
+    float mouse_delta_y_px;
+    bool is_forward_down;
+    bool is_backward_down;
+    bool is_left_down;
+    bool is_right_down;
+    bool is_up_down;
+    bool is_down_down;
+    bool is_sprint_down;
+    bool is_mouse_captured;
+    bool should_quit;
+};
 
 // ============================================================================
 // Lower Layer: Platform & GPU Renderer
@@ -192,6 +203,11 @@ struct gpu_mesh {
     SDL_GPUBuffer *vertex_buffer;
     SDL_GPUBuffer *index_buffer;
     uint32_t index_count;
+};
+
+struct gpu_atlas {
+    SDL_GPUTexture *texture;
+    SDL_GPUSampler *sampler;
 };
 
 struct gpu_context {
@@ -235,6 +251,7 @@ static SDL_GPUShader *load_spirv_shader(
     SDL_GPUDevice *device,
     const char *filename_rel,
     SDL_GPUShaderStage stage,
+    uint32_t num_samplers,
     uint32_t num_uniform_buffers)
 {
     assert(device != nullptr);
@@ -269,6 +286,7 @@ static SDL_GPUShader *load_spirv_shader(
         .entrypoint = "main",
         .format = SDL_GPU_SHADERFORMAT_SPIRV,
         .stage = stage,
+        .num_samplers = num_samplers,
         .num_uniform_buffers = num_uniform_buffers,
     };
 
@@ -298,8 +316,9 @@ static SDL_GPUGraphicsPipeline *create_voxel_pipeline(
 
     SDL_GPUShader *vertex_shader = load_spirv_shader(
         device,
-        "cube.vert.spv",
+        "voxel.vert.spv",
         SDL_GPU_SHADERSTAGE_VERTEX,
+        0,
         1);
     if (vertex_shader == nullptr) {
         return nullptr;
@@ -307,8 +326,9 @@ static SDL_GPUGraphicsPipeline *create_voxel_pipeline(
 
     SDL_GPUShader *fragment_shader = load_spirv_shader(
         device,
-        "cube.frag.spv",
+        "voxel.frag.spv",
         SDL_GPU_SHADERSTAGE_FRAGMENT,
+        1,
         0);
     if (fragment_shader == nullptr) {
         SDL_ReleaseGPUShader(device, vertex_shader);
@@ -333,8 +353,14 @@ static SDL_GPUGraphicsPipeline *create_voxel_pipeline(
         {
             .location = 1,
             .buffer_slot = 0,
-            .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-            .offset = offsetof(struct voxel_vertex, color_rgb),
+            .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
+            .offset = offsetof(struct voxel_vertex, uv),
+        },
+        {
+            .location = 2,
+            .buffer_slot = 0,
+            .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT,
+            .offset = offsetof(struct voxel_vertex, shade),
         },
     };
 
@@ -374,7 +400,6 @@ static SDL_GPUGraphicsPipeline *create_voxel_pipeline(
 
     SDL_GPUGraphicsPipeline *pipeline = SDL_CreateGPUGraphicsPipeline(device, &pipeline_info);
 
-    // Pipelines retain the compiled shader modules; the shader handles are no longer needed.
     SDL_ReleaseGPUShader(device, vertex_shader);
     SDL_ReleaseGPUShader(device, fragment_shader);
 
@@ -442,15 +467,15 @@ static void encode_mesh_render_pass(
     SDL_GPUTexture *swapchain_texture,
     SDL_GPUTexture *depth_texture,
     SDL_FColor clear_color_rgba,
+    const struct gpu_atlas *atlas,
     const struct gpu_mesh *mesh)
 {
     assert(command_buffer != nullptr);
     assert(pipeline != nullptr);
     assert(swapchain_texture != nullptr);
     assert(depth_texture != nullptr);
-    assert(mesh != nullptr);
-    assert(mesh->vertex_buffer != nullptr);
-    assert(mesh->index_buffer != nullptr);
+    assert(atlas != nullptr && atlas->texture != nullptr && atlas->sampler != nullptr);
+    assert(mesh != nullptr && mesh->vertex_buffer != nullptr && mesh->index_buffer != nullptr);
     assert(mesh->index_count > 0);
 
     const SDL_GPUColorTargetInfo color_target_info = {
@@ -489,10 +514,154 @@ static void encode_mesh_render_pass(
         .buffer = mesh->index_buffer,
         .offset = 0,
     };
-    SDL_BindGPUIndexBuffer(render_pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+    SDL_BindGPUIndexBuffer(render_pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+
+    const SDL_GPUTextureSamplerBinding sampler_binding = {
+        .texture = atlas->texture,
+        .sampler = atlas->sampler,
+    };
+    SDL_BindGPUFragmentSamplers(render_pass, 0, &sampler_binding, 1);
 
     SDL_DrawGPUIndexedPrimitives(render_pass, mesh->index_count, 1, 0, 0, 0);
     SDL_EndGPURenderPass(render_pass);
+}
+
+static void gpu_atlas_destroy(struct gpu_context *ctx, struct gpu_atlas *atlas)
+{
+    assert(ctx != nullptr);
+    assert(atlas != nullptr);
+
+    if (atlas->sampler != nullptr) {
+        assert(ctx->device != nullptr);
+        SDL_ReleaseGPUSampler(ctx->device, atlas->sampler);
+        atlas->sampler = nullptr;
+    }
+
+    if (atlas->texture != nullptr) {
+        assert(ctx->device != nullptr);
+        SDL_ReleaseGPUTexture(ctx->device, atlas->texture);
+        atlas->texture = nullptr;
+    }
+}
+
+static bool gpu_atlas_create(
+    struct gpu_context *ctx,
+    struct gpu_atlas *atlas,
+    const uint8_t *pixels_rgba8,
+    uint32_t width_px,
+    uint32_t height_px)
+{
+    assert(ctx != nullptr && ctx->device != nullptr);
+    assert(atlas != nullptr);
+    assert(atlas->texture == nullptr && atlas->sampler == nullptr);
+    assert(pixels_rgba8 != nullptr && width_px > 0 && height_px > 0);
+
+    atlas->texture = SDL_CreateGPUTexture(
+        ctx->device,
+        &(SDL_GPUTextureCreateInfo){
+            .type = SDL_GPU_TEXTURETYPE_2D,
+            .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+            .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            .width = width_px,
+            .height = height_px,
+            .layer_count_or_depth = 1,
+            .num_levels = 1,
+            .sample_count = SDL_GPU_SAMPLECOUNT_1,
+        });
+
+    atlas->sampler = SDL_CreateGPUSampler(
+        ctx->device,
+        &(SDL_GPUSamplerCreateInfo){
+            .min_filter = SDL_GPU_FILTER_NEAREST,
+            .mag_filter = SDL_GPU_FILTER_NEAREST,
+            .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+            .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            .address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+        });
+
+    if (atlas->texture == nullptr || atlas->sampler == nullptr) {
+        SDL_LogError(
+            SDL_LOG_CATEGORY_APPLICATION,
+            "Failed to create GPU atlas/sampler: %s",
+            SDL_GetError());
+        gpu_atlas_destroy(ctx, atlas);
+        return false;
+    }
+
+    const uint32_t image_bytes = width_px * height_px * 4u;
+    SDL_GPUTransferBuffer *transfer_buffer = SDL_CreateGPUTransferBuffer(
+        ctx->device,
+        &(SDL_GPUTransferBufferCreateInfo){
+            .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+            .size = image_bytes,
+        });
+    if (transfer_buffer == nullptr) {
+        SDL_LogError(
+            SDL_LOG_CATEGORY_APPLICATION,
+            "SDL_CreateGPUTransferBuffer (atlas) failed: %s",
+            SDL_GetError());
+        gpu_atlas_destroy(ctx, atlas);
+        return false;
+    }
+
+    void *mapped = SDL_MapGPUTransferBuffer(ctx->device, transfer_buffer, false);
+    if (mapped == nullptr) {
+        SDL_LogError(
+            SDL_LOG_CATEGORY_APPLICATION,
+            "SDL_MapGPUTransferBuffer (atlas) failed: %s",
+            SDL_GetError());
+        SDL_ReleaseGPUTransferBuffer(ctx->device, transfer_buffer);
+        gpu_atlas_destroy(ctx, atlas);
+        return false;
+    }
+
+    memcpy(mapped, pixels_rgba8, image_bytes);
+    SDL_UnmapGPUTransferBuffer(ctx->device, transfer_buffer);
+
+    SDL_GPUCommandBuffer *upload_cmd = SDL_AcquireGPUCommandBuffer(ctx->device);
+    if (upload_cmd == nullptr) {
+        SDL_LogError(
+            SDL_LOG_CATEGORY_APPLICATION,
+            "SDL_AcquireGPUCommandBuffer (atlas) failed: %s",
+            SDL_GetError());
+        SDL_ReleaseGPUTransferBuffer(ctx->device, transfer_buffer);
+        gpu_atlas_destroy(ctx, atlas);
+        return false;
+    }
+
+    SDL_GPUCopyPass *copy_pass = SDL_BeginGPUCopyPass(upload_cmd);
+    assert(copy_pass != nullptr);
+
+    SDL_UploadToGPUTexture(
+        copy_pass,
+        &(SDL_GPUTextureTransferInfo){
+            .transfer_buffer = transfer_buffer,
+            .offset = 0,
+            .pixels_per_row = width_px,
+            .rows_per_layer = height_px,
+        },
+        &(SDL_GPUTextureRegion){
+            .texture = atlas->texture,
+            .w = width_px,
+            .h = height_px,
+            .d = 1,
+        },
+        false);
+
+    SDL_EndGPUCopyPass(copy_pass);
+    SDL_ReleaseGPUTransferBuffer(ctx->device, transfer_buffer);
+
+    if (!SDL_SubmitGPUCommandBuffer(upload_cmd)) {
+        SDL_LogError(
+            SDL_LOG_CATEGORY_APPLICATION,
+            "SDL_SubmitGPUCommandBuffer (atlas) failed: %s",
+            SDL_GetError());
+        gpu_atlas_destroy(ctx, atlas);
+        return false;
+    }
+
+    return true;
 }
 
 static void gpu_mesh_destroy(struct gpu_context *ctx, struct gpu_mesh *mesh)
@@ -520,19 +689,17 @@ static bool gpu_mesh_create(
     struct gpu_mesh *mesh,
     const struct voxel_vertex *vertices,
     uint32_t vertex_count,
-    const uint16_t *indices,
+    const uint32_t *indices,
     uint32_t index_count)
 {
-    assert(ctx != nullptr);
-    assert(ctx->device != nullptr);
+    assert(ctx != nullptr && ctx->device != nullptr);
     assert(mesh != nullptr);
-    assert(mesh->vertex_buffer == nullptr);
-    assert(mesh->index_buffer == nullptr);
+    assert(mesh->vertex_buffer == nullptr && mesh->index_buffer == nullptr);
     assert(vertices != nullptr && vertex_count > 0);
     assert(indices != nullptr && index_count > 0);
 
     const uint32_t vertex_bytes = vertex_count * (uint32_t)sizeof(struct voxel_vertex);
-    const uint32_t index_bytes = index_count * (uint32_t)sizeof(uint16_t);
+    const uint32_t index_bytes = index_count * (uint32_t)sizeof(uint32_t);
     const uint32_t total_bytes = vertex_bytes + index_bytes;
 
     mesh->vertex_buffer = SDL_CreateGPUBuffer(
@@ -661,8 +828,7 @@ static void gpu_context_destroy(struct gpu_context *ctx)
     }
 
     if (ctx->is_window_claimed) {
-        assert(ctx->device != nullptr);
-        assert(ctx->window != nullptr);
+        assert(ctx->device != nullptr && ctx->window != nullptr);
         SDL_ReleaseWindowFromGPUDevice(ctx->device, ctx->window);
         ctx->is_window_claimed = false;
     }
@@ -673,6 +839,7 @@ static void gpu_context_destroy(struct gpu_context *ctx)
     }
 
     if (ctx->window != nullptr) {
+        SDL_SetWindowRelativeMouseMode(ctx->window, false);
         SDL_DestroyWindow(ctx->window);
         ctx->window = nullptr;
     }
@@ -693,10 +860,9 @@ static bool gpu_context_create(
     assert(title_utf8 != nullptr);
     assert(width_px > 0 && height_px > 0);
     assert(!ctx->is_sdl_video_initialized);
-    assert(ctx->window == nullptr);
-    assert(ctx->device == nullptr);
+    assert(ctx->window == nullptr && ctx->device == nullptr);
 
-    SDL_SetAppMetadata(title_utf8, "0.2.0", "dev.voxel.engine");
+    SDL_SetAppMetadata(title_utf8, "0.3.0", "dev.voxel.engine");
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "SDL_Init failed: %s", SDL_GetError());
@@ -762,21 +928,44 @@ static bool gpu_context_create(
     ctx->viewport_width_px = (uint32_t)pixel_w;
     ctx->viewport_height_px = (uint32_t)pixel_h;
 
+    if (!SDL_SetWindowRelativeMouseMode(ctx->window, true)) {
+        SDL_LogWarn(
+            SDL_LOG_CATEGORY_APPLICATION,
+            "SDL_SetWindowRelativeMouseMode failed: %s",
+            SDL_GetError());
+    }
+
     return true;
 }
 
-static bool gpu_poll_should_quit(struct gpu_context *ctx)
+static void platform_set_mouse_capture(
+    struct gpu_context *ctx,
+    struct platform_input *input,
+    bool captured)
 {
-    assert(ctx != nullptr);
-    assert(ctx->is_sdl_video_initialized);
-    assert(ctx->window != nullptr);
+    assert(ctx != nullptr && ctx->window != nullptr);
+    assert(input != nullptr);
+
+    if (SDL_SetWindowRelativeMouseMode(ctx->window, captured)) {
+        input->is_mouse_captured = captured;
+    }
+}
+
+static void platform_poll_input(struct gpu_context *ctx, struct platform_input *input)
+{
+    assert(ctx != nullptr && ctx->is_sdl_video_initialized && ctx->window != nullptr);
+    assert(input != nullptr);
+
+    input->mouse_delta_x_px = 0.0f;
+    input->mouse_delta_y_px = 0.0f;
 
     SDL_Event event = {};
     while (SDL_PollEvent(&event)) {
         switch (event.type) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-                return true;
+                input->should_quit = true;
+                break;
 
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 if (event.window.data1 > 0 && event.window.data2 > 0) {
@@ -785,18 +974,64 @@ static bool gpu_poll_should_quit(struct gpu_context *ctx)
                 }
                 break;
 
-            case SDL_EVENT_KEY_DOWN:
-                if (event.key.key == SDLK_ESCAPE) {
-                    return true;
+            case SDL_EVENT_WINDOW_FOCUS_LOST:
+                input->is_forward_down = false;
+                input->is_backward_down = false;
+                input->is_left_down = false;
+                input->is_right_down = false;
+                input->is_up_down = false;
+                input->is_down_down = false;
+                input->is_sprint_down = false;
+                platform_set_mouse_capture(ctx, input, false);
+                break;
+
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                if (event.button.button == SDL_BUTTON_LEFT && !input->is_mouse_captured) {
+                    platform_set_mouse_capture(ctx, input, true);
                 }
                 break;
+
+            case SDL_EVENT_MOUSE_MOTION:
+                if (input->is_mouse_captured) {
+                    input->mouse_delta_x_px += event.motion.xrel;
+                    input->mouse_delta_y_px += event.motion.yrel;
+                }
+                break;
+
+            case SDL_EVENT_KEY_DOWN:
+            case SDL_EVENT_KEY_UP: {
+                if (event.key.repeat) {
+                    break;
+                }
+                const bool is_down = (event.type == SDL_EVENT_KEY_DOWN);
+                switch (event.key.scancode) {
+                    case SDL_SCANCODE_W:      input->is_forward_down = is_down;  break;
+                    case SDL_SCANCODE_S:      input->is_backward_down = is_down; break;
+                    case SDL_SCANCODE_A:      input->is_left_down = is_down;     break;
+                    case SDL_SCANCODE_D:      input->is_right_down = is_down;    break;
+                    case SDL_SCANCODE_SPACE:  input->is_up_down = is_down;       break;
+                    case SDL_SCANCODE_LSHIFT: input->is_down_down = is_down;     break;
+                    case SDL_SCANCODE_LCTRL:  input->is_sprint_down = is_down;   break;
+                    case SDL_SCANCODE_TAB:
+                        if (is_down) {
+                            platform_set_mouse_capture(ctx, input, !input->is_mouse_captured);
+                        }
+                        break;
+                    case SDL_SCANCODE_ESCAPE:
+                        if (is_down) {
+                            input->should_quit = true;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+                break;
+            }
 
             default:
                 break;
         }
     }
-
-    return false;
 }
 
 static float gpu_get_aspect_ratio(const struct gpu_context *ctx)
@@ -810,14 +1045,12 @@ static bool gpu_render_mesh_frame(
     struct gpu_context *ctx,
     SDL_FColor clear_color_rgba,
     struct mat4 mvp_matrix,
+    const struct gpu_atlas *atlas,
     const struct gpu_mesh *mesh)
 {
-    assert(ctx != nullptr);
-    assert(ctx->device != nullptr);
-    assert(ctx->window != nullptr);
-    assert(ctx->pipeline != nullptr);
-    assert(ctx->is_window_claimed);
-    assert(mesh != nullptr);
+    assert(ctx != nullptr && ctx->device != nullptr && ctx->window != nullptr);
+    assert(ctx->pipeline != nullptr && ctx->is_window_claimed);
+    assert(atlas != nullptr && mesh != nullptr);
 
     SDL_GPUCommandBuffer *command_buffer = SDL_AcquireGPUCommandBuffer(ctx->device);
     if (command_buffer == nullptr) {
@@ -860,6 +1093,7 @@ static bool gpu_render_mesh_frame(
             swapchain_texture,
             ctx->depth_texture,
             clear_color_rgba,
+            atlas,
             mesh);
     }
 
@@ -875,54 +1109,429 @@ static bool gpu_render_mesh_frame(
 }
 
 // ============================================================================
-// Higher Layer: Voxel Cube Scene & Main Loop
+// Voxel World & Meshing Layer
 // ============================================================================
 
-// Unit cube centered at origin, CCW winding when viewed from outside.
-constexpr struct voxel_vertex unit_cube_vertices[] = {
-    // +Z front (grass-side green/brown)
-    { { -0.5f, -0.5f,  0.5f }, { 0.45f, 0.30f, 0.18f } },
-    { {  0.5f, -0.5f,  0.5f }, { 0.45f, 0.30f, 0.18f } },
-    { {  0.5f,  0.5f,  0.5f }, { 0.30f, 0.72f, 0.25f } },
-    { { -0.5f,  0.5f,  0.5f }, { 0.30f, 0.72f, 0.25f } },
-    // -Z back
-    { {  0.5f, -0.5f, -0.5f }, { 0.36f, 0.24f, 0.14f } },
-    { { -0.5f, -0.5f, -0.5f }, { 0.36f, 0.24f, 0.14f } },
-    { { -0.5f,  0.5f, -0.5f }, { 0.24f, 0.58f, 0.20f } },
-    { {  0.5f,  0.5f, -0.5f }, { 0.24f, 0.58f, 0.20f } },
-    // +X right
-    { {  0.5f, -0.5f,  0.5f }, { 0.40f, 0.27f, 0.16f } },
-    { {  0.5f, -0.5f, -0.5f }, { 0.40f, 0.27f, 0.16f } },
-    { {  0.5f,  0.5f, -0.5f }, { 0.27f, 0.65f, 0.22f } },
-    { {  0.5f,  0.5f,  0.5f }, { 0.27f, 0.65f, 0.22f } },
-    // -X left
-    { { -0.5f, -0.5f, -0.5f }, { 0.38f, 0.25f, 0.15f } },
-    { { -0.5f, -0.5f,  0.5f }, { 0.38f, 0.25f, 0.15f } },
-    { { -0.5f,  0.5f,  0.5f }, { 0.25f, 0.62f, 0.21f } },
-    { { -0.5f,  0.5f, -0.5f }, { 0.25f, 0.62f, 0.21f } },
-    // +Y top (bright grass)
-    { { -0.5f,  0.5f,  0.5f }, { 0.36f, 0.82f, 0.30f } },
-    { {  0.5f,  0.5f,  0.5f }, { 0.36f, 0.82f, 0.30f } },
-    { {  0.5f,  0.5f, -0.5f }, { 0.36f, 0.82f, 0.30f } },
-    { { -0.5f,  0.5f, -0.5f }, { 0.36f, 0.82f, 0.30f } },
-    // -Y bottom (dirt)
-    { { -0.5f, -0.5f, -0.5f }, { 0.28f, 0.18f, 0.10f } },
-    { {  0.5f, -0.5f, -0.5f }, { 0.28f, 0.18f, 0.10f } },
-    { {  0.5f, -0.5f,  0.5f }, { 0.28f, 0.18f, 0.10f } },
-    { { -0.5f, -0.5f,  0.5f }, { 0.28f, 0.18f, 0.10f } },
+enum block_id : uint8_t {
+    BLOCK_AIR = 0,
+    BLOCK_GRASS = 1,
+    BLOCK_DIRT = 2,
+    BLOCK_STONE = 3,
+    BLOCK_COUNT,
 };
 
-constexpr uint16_t unit_cube_indices[] = {
-     0,  1,  2,  0,  2,  3,
-     4,  5,  6,  4,  6,  7,
-     8,  9, 10,  8, 10, 11,
-    12, 13, 14, 12, 14, 15,
-    16, 17, 18, 16, 18, 19,
-    20, 21, 22, 20, 22, 23,
+enum face_dir : uint8_t {
+    FACE_POS_Z = 0,
+    FACE_NEG_Z = 1,
+    FACE_POS_X = 2,
+    FACE_NEG_X = 3,
+    FACE_POS_Y = 4,
+    FACE_NEG_Y = 5,
+    FACE_COUNT,
 };
 
-static_assert(SDL_arraysize(unit_cube_vertices) == 24);
-static_assert(SDL_arraysize(unit_cube_indices) == 36);
+enum atlas_tile : uint8_t {
+    TILE_GRASS_TOP = 0,
+    TILE_GRASS_SIDE = 1,
+    TILE_DIRT = 2,
+    TILE_STONE = 3,
+};
+
+struct voxel_chunk {
+    enum block_id blocks[chunk_volume_blocks];
+};
+
+static uint32_t hash_u32(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static void write_atlas_pixel(
+    uint8_t *pixels_rgba8,
+    uint32_t x_px,
+    uint32_t y_px,
+    uint8_t r,
+    uint8_t g,
+    uint8_t b)
+{
+    assert(x_px < atlas_width_px && y_px < atlas_height_px);
+    const size_t idx = ((size_t)y_px * atlas_width_px + x_px) * 4u;
+    pixels_rgba8[idx + 0] = r;
+    pixels_rgba8[idx + 1] = g;
+    pixels_rgba8[idx + 2] = b;
+    pixels_rgba8[idx + 3] = 255;
+}
+
+static void generate_voxel_atlas_rgba8(uint8_t *out_pixels_rgba8, size_t buffer_bytes)
+{
+    assert(out_pixels_rgba8 != nullptr);
+    assert(buffer_bytes == (size_t)atlas_width_px * atlas_height_px * 4u);
+
+    for (uint32_t y = 0; y < atlas_tile_size_px; ++y) {
+        for (uint32_t x = 0; x < atlas_tile_size_px; ++x) {
+            const uint32_t n = hash_u32(x * 1973u + y * 9277u + 1337u) & 31u;
+            const int32_t jitter = (int32_t)n - 16;
+
+            // Tile 0: Grass top
+            write_atlas_pixel(
+                out_pixels_rgba8,
+                TILE_GRASS_TOP * atlas_tile_size_px + x,
+                y,
+                (uint8_t)(72 + jitter / 2),
+                (uint8_t)(168 + jitter),
+                (uint8_t)(58 + jitter / 2));
+
+            // Tile 1: Grass side (top 4 px grass overhang + dirt below)
+            const bool is_grass_lip = (y < 3u) || (y == 3u && ((x * 5u + 1u) % 3u == 0u));
+            if (is_grass_lip) {
+                write_atlas_pixel(
+                    out_pixels_rgba8,
+                    TILE_GRASS_SIDE * atlas_tile_size_px + x,
+                    y,
+                    (uint8_t)(72 + jitter / 2),
+                    (uint8_t)(164 + jitter),
+                    (uint8_t)(56 + jitter / 2));
+            } else {
+                write_atlas_pixel(
+                    out_pixels_rgba8,
+                    TILE_GRASS_SIDE * atlas_tile_size_px + x,
+                    y,
+                    (uint8_t)(124 + jitter),
+                    (uint8_t)(86 + jitter / 2),
+                    (uint8_t)(54 + jitter / 2));
+            }
+
+            // Tile 2: Dirt
+            write_atlas_pixel(
+                out_pixels_rgba8,
+                TILE_DIRT * atlas_tile_size_px + x,
+                y,
+                (uint8_t)(124 + jitter),
+                (uint8_t)(86 + jitter / 2),
+                (uint8_t)(54 + jitter / 2));
+
+            // Tile 3: Stone
+            const uint8_t stone_val = (uint8_t)(128 + jitter);
+            write_atlas_pixel(
+                out_pixels_rgba8,
+                TILE_STONE * atlas_tile_size_px + x,
+                y,
+                stone_val,
+                stone_val,
+                (uint8_t)(stone_val + 4));
+        }
+    }
+}
+
+static size_t chunk_index(int32_t x, int32_t y, int32_t z)
+{
+    assert(x >= 0 && x < chunk_size_x);
+    assert(y >= 0 && y < chunk_size_y);
+    assert(z >= 0 && z < chunk_size_z);
+    return (size_t)((y * chunk_size_z + z) * chunk_size_x + x);
+}
+
+static enum block_id chunk_get_block(const struct voxel_chunk *chunk, int32_t x, int32_t y, int32_t z)
+{
+    assert(chunk != nullptr);
+    if (x < 0 || x >= chunk_size_x ||
+        y < 0 || y >= chunk_size_y ||
+        z < 0 || z >= chunk_size_z) {
+        return BLOCK_AIR;
+    }
+    return chunk->blocks[chunk_index(x, y, z)];
+}
+
+static void chunk_generate_terrain(struct voxel_chunk *chunk)
+{
+    assert(chunk != nullptr);
+    memset(chunk, 0, sizeof(*chunk));
+
+    for (int32_t z = 0; z < chunk_size_z; ++z) {
+        for (int32_t x = 0; x < chunk_size_x; ++x) {
+            const float wave_a = sinf((float)x * 0.22f) * 1.8f;
+            const float wave_b = cosf((float)z * 0.20f) * 1.8f;
+            const float wave_c = sinf((float)(x + z) * 0.14f) * 1.2f;
+            int32_t surface_y = 5 + (int32_t)lroundf(wave_a + wave_b + wave_c);
+
+            if (surface_y < 1) {
+                surface_y = 1;
+            }
+            if (surface_y >= chunk_size_y - 1) {
+                surface_y = chunk_size_y - 2;
+            }
+
+            for (int32_t y = 0; y <= surface_y; ++y) {
+                enum block_id block = BLOCK_STONE;
+                if (y == surface_y) {
+                    block = BLOCK_GRASS;
+                } else if (y >= surface_y - 2) {
+                    block = BLOCK_DIRT;
+                }
+                chunk->blocks[chunk_index(x, y, z)] = block;
+            }
+        }
+    }
+}
+
+static void emit_voxel_face(
+    struct voxel_vertex *vertices,
+    uint32_t *vertex_count,
+    uint32_t *indices,
+    uint32_t *index_count,
+    int32_t bx,
+    int32_t by,
+    int32_t bz,
+    enum face_dir dir,
+    enum atlas_tile tile)
+{
+    // Outward CCW quad offsets per face direction [face][corner][xyz].
+    constexpr float face_corners[FACE_COUNT][4][3] = {
+        // FACE_POS_Z (+Z)
+        { { 0.0f, 0.0f, 1.0f }, { 1.0f, 0.0f, 1.0f }, { 1.0f, 1.0f, 1.0f }, { 0.0f, 1.0f, 1.0f } },
+        // FACE_NEG_Z (-Z)
+        { { 1.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 1.0f, 1.0f, 0.0f } },
+        // FACE_POS_X (+X)
+        { { 1.0f, 0.0f, 1.0f }, { 1.0f, 0.0f, 0.0f }, { 1.0f, 1.0f, 0.0f }, { 1.0f, 1.0f, 1.0f } },
+        // FACE_NEG_X (-X)
+        { { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, 1.0f }, { 0.0f, 1.0f, 0.0f } },
+        // FACE_POS_Y (+Y)
+        { { 0.0f, 1.0f, 1.0f }, { 1.0f, 1.0f, 1.0f }, { 1.0f, 1.0f, 0.0f }, { 0.0f, 1.0f, 0.0f } },
+        // FACE_NEG_Y (-Y)
+        { { 0.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f } },
+    };
+
+    constexpr float face_shades[FACE_COUNT] = {
+        0.78f, // +Z
+        0.78f, // -Z
+        0.88f, // +X
+        0.88f, // -X
+        1.00f, // +Y
+        0.55f, // -Y
+    };
+
+    constexpr float uv_inset = 0.001f;
+    const float tile_u_step = 1.0f / (float)atlas_tile_count;
+    const float u0 = (float)tile * tile_u_step + uv_inset;
+    const float u1 = (float)(tile + 1u) * tile_u_step - uv_inset;
+    constexpr float v0 = 0.0f + uv_inset;
+    constexpr float v1 = 1.0f - uv_inset;
+
+    const float corner_uv[4][2] = {
+        { u0, v1 },
+        { u1, v1 },
+        { u1, v0 },
+        { u0, v0 },
+    };
+
+    const uint32_t base_vertex = *vertex_count;
+    const float fx = (float)bx;
+    const float fy = (float)by;
+    const float fz = (float)bz;
+    const float shade = face_shades[dir];
+
+    for (uint32_t i = 0; i < 4; ++i) {
+        vertices[base_vertex + i] = (struct voxel_vertex){
+            .position_m = {
+                fx + face_corners[dir][i][0],
+                fy + face_corners[dir][i][1],
+                fz + face_corners[dir][i][2],
+            },
+            .uv = { corner_uv[i][0], corner_uv[i][1] },
+            .shade = shade,
+        };
+    }
+
+    const uint32_t base_index = *index_count;
+    indices[base_index + 0] = base_vertex + 0;
+    indices[base_index + 1] = base_vertex + 1;
+    indices[base_index + 2] = base_vertex + 2;
+    indices[base_index + 3] = base_vertex + 0;
+    indices[base_index + 4] = base_vertex + 2;
+    indices[base_index + 5] = base_vertex + 3;
+
+    *vertex_count += 4;
+    *index_count += 6;
+}
+
+static bool chunk_upload_mesh(
+    struct gpu_context *gpu,
+    struct gpu_mesh *out_mesh,
+    const struct voxel_chunk *chunk)
+{
+    assert(gpu != nullptr && out_mesh != nullptr && chunk != nullptr);
+
+    constexpr int32_t neighbor_offsets[FACE_COUNT][3] = {
+        {  0,  0,  1 }, // FACE_POS_Z
+        {  0,  0, -1 }, // FACE_NEG_Z
+        {  1,  0,  0 }, // FACE_POS_X
+        { -1,  0,  0 }, // FACE_NEG_X
+        {  0,  1,  0 }, // FACE_POS_Y
+        {  0, -1,  0 }, // FACE_NEG_Y
+    };
+
+    constexpr enum atlas_tile block_face_tiles[BLOCK_COUNT][FACE_COUNT] = {
+        [BLOCK_AIR] = { 0 },
+        [BLOCK_GRASS] = {
+            TILE_GRASS_SIDE, TILE_GRASS_SIDE,
+            TILE_GRASS_SIDE, TILE_GRASS_SIDE,
+            TILE_GRASS_TOP,  TILE_DIRT,
+        },
+        [BLOCK_DIRT] = {
+            TILE_DIRT, TILE_DIRT, TILE_DIRT, TILE_DIRT, TILE_DIRT, TILE_DIRT,
+        },
+        [BLOCK_STONE] = {
+            TILE_STONE, TILE_STONE, TILE_STONE, TILE_STONE, TILE_STONE, TILE_STONE,
+        },
+    };
+
+    // Upper bound on visible faces in a single chunk (checkerboard bound <= 3 * volume + surface).
+    const uint32_t max_faces = (uint32_t)chunk_volume_blocks * 6u;
+    const uint32_t max_vertices = max_faces * 4u;
+    const uint32_t max_indices = max_faces * 6u;
+
+    struct voxel_vertex *vertices = SDL_malloc((size_t)max_vertices * sizeof(*vertices));
+    uint32_t *indices = SDL_malloc((size_t)max_indices * sizeof(*indices));
+    if (vertices == nullptr || indices == nullptr) {
+        SDL_free(vertices);
+        SDL_free(indices);
+        return false;
+    }
+
+    uint32_t vertex_count = 0;
+    uint32_t index_count = 0;
+
+    for (int32_t y = 0; y < chunk_size_y; ++y) {
+        for (int32_t z = 0; z < chunk_size_z; ++z) {
+            for (int32_t x = 0; x < chunk_size_x; ++x) {
+                const enum block_id block = chunk_get_block(chunk, x, y, z);
+                if (block == BLOCK_AIR) {
+                    continue;
+                }
+
+                for (uint8_t dir = 0; dir < FACE_COUNT; ++dir) {
+                    const int32_t nx = x + neighbor_offsets[dir][0];
+                    const int32_t ny = y + neighbor_offsets[dir][1];
+                    const int32_t nz = z + neighbor_offsets[dir][2];
+
+                    if (chunk_get_block(chunk, nx, ny, nz) == BLOCK_AIR) {
+                        assert(vertex_count + 4 <= max_vertices);
+                        assert(index_count + 6 <= max_indices);
+                        emit_voxel_face(
+                            vertices,
+                            &vertex_count,
+                            indices,
+                            &index_count,
+                            x,
+                            y,
+                            z,
+                            (enum face_dir)dir,
+                            block_face_tiles[block][dir]);
+                    }
+                }
+            }
+        }
+    }
+
+    SDL_Log("Chunk meshed: %u vertices, %u indices (%u quads)",
+            vertex_count,
+            index_count,
+            index_count / 6u);
+
+    const bool uploaded = gpu_mesh_create(
+        gpu,
+        out_mesh,
+        vertices,
+        vertex_count,
+        indices,
+        index_count);
+
+    SDL_free(vertices);
+    SDL_free(indices);
+    return uploaded;
+}
+
+// ============================================================================
+// Higher Layer: First-Person Camera & Application Loop
+// ============================================================================
+
+struct player_camera {
+    struct vec3 position_m;
+    float yaw_rad;
+    float pitch_rad;
+};
+
+static void camera_update(
+    struct player_camera *cam,
+    const struct platform_input *input,
+    float dt_sec)
+{
+    assert(cam != nullptr && input != nullptr);
+    assert(dt_sec >= 0.0f);
+
+    cam->yaw_rad += input->mouse_delta_x_px * camera_mouse_sensitivity_rad_per_px;
+    cam->pitch_rad -= input->mouse_delta_y_px * camera_mouse_sensitivity_rad_per_px;
+
+    if (cam->pitch_rad > camera_pitch_limit_rad) {
+        cam->pitch_rad = camera_pitch_limit_rad;
+    }
+    if (cam->pitch_rad < -camera_pitch_limit_rad) {
+        cam->pitch_rad = -camera_pitch_limit_rad;
+    }
+
+    const float cos_yaw = cosf(cam->yaw_rad);
+    const float sin_yaw = sinf(cam->yaw_rad);
+
+    // Horizontal movement vectors aligned with camera yaw.
+    const struct vec3 forward_xz = { sin_yaw, 0.0f, -cos_yaw };
+    const struct vec3 right_xz = { cos_yaw, 0.0f, sin_yaw };
+
+    struct vec3 move_dir = {};
+    if (input->is_forward_down)  { move_dir = vec3_add(move_dir, forward_xz); }
+    if (input->is_backward_down) { move_dir = vec3_sub(move_dir, forward_xz); }
+    if (input->is_right_down)    { move_dir = vec3_add(move_dir, right_xz); }
+    if (input->is_left_down)     { move_dir = vec3_sub(move_dir, right_xz); }
+    if (input->is_up_down)       { move_dir.y += 1.0f; }
+    if (input->is_down_down)     { move_dir.y -= 1.0f; }
+
+    if (vec3_dot(move_dir, move_dir) > 1e-6f) {
+        const float speed_mps = input->is_sprint_down
+            ? camera_move_speed_mps * camera_sprint_multiplier
+            : camera_move_speed_mps;
+        const struct vec3 velocity_mps = vec3_scale(vec3_normalize(move_dir), speed_mps);
+        cam->position_m = vec3_add(cam->position_m, vec3_scale(velocity_mps, dt_sec));
+    }
+}
+
+static struct mat4 camera_compute_view_proj(
+    const struct player_camera *cam,
+    float aspect_ratio)
+{
+    assert(cam != nullptr);
+    assert(camera_near_m > 0.0f && camera_far_m > camera_near_m);
+
+    const float cos_pitch = cosf(cam->pitch_rad);
+    const struct vec3 forward = {
+        cos_pitch * sinf(cam->yaw_rad),
+        sinf(cam->pitch_rad),
+        -cos_pitch * cosf(cam->yaw_rad),
+    };
+    const struct vec3 world_up = { 0.0f, 1.0f, 0.0f };
+    const struct vec3 target_m = vec3_add(cam->position_m, forward);
+
+    const struct mat4 view = mat4_look_at(cam->position_m, target_m, world_up);
+    const struct mat4 proj = mat4_perspective_zo(
+        camera_fov_y_rad,
+        aspect_ratio,
+        camera_near_m,
+        camera_far_m);
+    return mat4_multiply(proj, view);
+}
 
 int main(void)
 {
@@ -935,54 +1544,65 @@ int main(void)
         return 1;
     }
 
-    struct gpu_mesh cube_mesh = {};
-    if (!gpu_mesh_create(
-            &gpu,
-            &cube_mesh,
-            unit_cube_vertices,
-            SDL_arraysize(unit_cube_vertices),
-            unit_cube_indices,
-            SDL_arraysize(unit_cube_indices))) {
+    uint8_t atlas_pixels[atlas_width_px * atlas_height_px * 4u] = {};
+    generate_voxel_atlas_rgba8(atlas_pixels, sizeof(atlas_pixels));
+
+    struct gpu_atlas atlas = {};
+    if (!gpu_atlas_create(&gpu, &atlas, atlas_pixels, atlas_width_px, atlas_height_px)) {
         gpu_context_destroy(&gpu);
         return 1;
     }
 
-    const uint64_t start_ticks_ns = SDL_GetTicksNS();
-    const struct vec3 camera_eye_m = { 0.0f, 1.2f, 2.6f };
-    const struct vec3 camera_target_m = { 0.0f, 0.0f, 0.0f };
-    const struct vec3 world_up = { 0.0f, 1.0f, 0.0f };
-    const struct mat4 view_matrix = mat4_look_at(camera_eye_m, camera_target_m, world_up);
+    struct voxel_chunk chunk = {};
+    chunk_generate_terrain(&chunk);
 
+    struct gpu_mesh chunk_mesh = {};
+    if (!chunk_upload_mesh(&gpu, &chunk_mesh, &chunk)) {
+        gpu_atlas_destroy(&gpu, &atlas);
+        gpu_context_destroy(&gpu);
+        return 1;
+    }
+
+    struct platform_input input = {
+        .is_mouse_captured = true,
+    };
+
+    struct player_camera camera = {
+        .position_m = { 16.0f, 11.0f, 38.0f },
+        .yaw_rad = 0.0f,
+        .pitch_rad = -0.25f,
+    };
+
+    uint64_t prev_ticks_ns = SDL_GetTicksNS();
     int exit_code = 0;
-    bool is_running = true;
 
-    while (is_running) {
-        if (gpu_poll_should_quit(&gpu)) {
-            is_running = false;
+    while (!input.should_quit) {
+        const uint64_t now_ticks_ns = SDL_GetTicksNS();
+        float dt_sec = (float)((double)(now_ticks_ns - prev_ticks_ns) * 1e-9);
+        prev_ticks_ns = now_ticks_ns;
+        if (dt_sec > 0.1f) {
+            dt_sec = 0.1f;
+        }
+
+        platform_poll_input(&gpu, &input);
+        if (input.should_quit) {
             continue;
         }
 
-        const float elapsed_sec = (float)((double)(SDL_GetTicksNS() - start_ticks_ns) * 1e-9);
-        const struct mat4 model_matrix = mat4_multiply(
-            mat4_rotate_y(elapsed_sec * 1.1f),
-            mat4_rotate_x(elapsed_sec * 0.6f));
-        const struct mat4 proj_matrix = mat4_perspective_zo(
-            camera_fov_y_rad,
-            gpu_get_aspect_ratio(&gpu),
-            camera_near_m,
-            camera_far_m);
-        const struct mat4 mvp_matrix = mat4_multiply(
-            proj_matrix,
-            mat4_multiply(view_matrix, model_matrix));
+        camera_update(&camera, &input, dt_sec);
+        const struct mat4 mvp_matrix = camera_compute_view_proj(
+            &camera,
+            gpu_get_aspect_ratio(&gpu));
 
-        if (!gpu_render_mesh_frame(&gpu, sky_clear_color_rgba, mvp_matrix, &cube_mesh)) {
+        if (!gpu_render_mesh_frame(&gpu, sky_clear_color_rgba, mvp_matrix, &atlas, &chunk_mesh)) {
             exit_code = 1;
-            is_running = false;
+            input.should_quit = true;
         }
     }
 
     SDL_WaitForGPUIdle(gpu.device);
-    gpu_mesh_destroy(&gpu, &cube_mesh);
+    gpu_mesh_destroy(&gpu, &chunk_mesh);
+    gpu_atlas_destroy(&gpu, &atlas);
     gpu_context_destroy(&gpu);
     return exit_code;
 }

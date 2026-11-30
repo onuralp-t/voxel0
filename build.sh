@@ -9,6 +9,6 @@ SDL_LIBS=$(pkg-config --libs $SDL_PKGS)
 mkdir -p build
 
 set -x
-glslc -fshader-stage=vertex shaders/cube.vert.glsl -o build/cube.vert.spv
-glslc -fshader-stage=fragment shaders/cube.frag.glsl -o build/cube.frag.spv
+glslc -fshader-stage=vertex shaders/voxel.vert.glsl -o build/voxel.vert.spv
+glslc -fshader-stage=fragment shaders/voxel.frag.glsl -o build/voxel.frag.spv
 clang -o ./build/voxel ./src/main.c $CFLAGS $SDL_CFLAGS $SDL_LIBS
